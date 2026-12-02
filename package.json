@@ -1,7 +1,7 @@
 {
   "name": "dsh-usage-dashboard",
   "description": "DeepSeek Harness usage dashboard as a first-class composition plugin: durable cross-session usage ledger (host) + sidebar dashboard (trusted browser half), no dynamic-plugin approval needed",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "main": "lib/index.js",

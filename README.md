@@ -48,8 +48,29 @@ and carries over seamlessly.
 ## Requirements
 
 A DeepSeek Harness **web-profile** deployment that mounts `storage-domain`,
-`session-persistence`, and `webServer` (the standard web bundle does). The
-plugin reads only public services — it changes no harness code.
+`session-persistence`, `session-projection`, `session`, and `webServer` (the
+standard web bundle does). The plugin reads only public services — it changes
+no harness code.
+
+### Harness API compatibility
+
+This release targets the harness 0.2.x service surface. Earlier code was
+written against two APIs that no longer exist, which is why the ledger
+silently stopped advancing on 0.2.x: the harness contains `session/event`
+listener failures (log and continue), so a `TypeError` inside the listener
+looks like "nothing happened" instead of an error.
+
+| Concern | 0.2.x (this release) | Removed |
+|---|---|---|
+| Live session log | `session.snapshotEvents(from, to)` | `session.events` |
+| Fork boundary | `session.inheritedEventCount` | `session.header.seedLength` |
+| Stored log read | `sessionPersistence.open(id, 'read')` → `handle.read(offset)` → `handle.close()` | `sessionPersistence.readFrom(id, seq)` |
+| `sessionPersistence.list()` row | `{ header, formatStatus, revision, sizeBytes, location }` | a flat header |
+| Usage event | `assistant/message.usage` | the `assistant/chunk` usage chunk |
+| First-token time | `assistant/message.stream` record timestamps | the live chunk stream |
+
+`assistant/chunk` handling stays in the fold so replaying a pre-0.2 log still
+counts its samples, but current builds never emit that event.
 
 ## Installation (per deployment)
 
@@ -81,11 +102,12 @@ plugin reads only public services — it changes no harness code.
    - insert:
        - id: usage-dashboard
          name: dsh-usage-dashboard
-   # Keep only the most feature-complete dashboard: disable the shipped
-   # projection-only footer action (same sidebar cell).
-   - id: ui-dashboard
-     disabled: true
    ```
+
+   Older builds also shipped a projection-only footer action under the id
+   `ui-dashboard`; where that row exists, disable it so the sidebar keeps a
+   single 用量 action. The row is absent from 0.2.x, so no patch entry is
+   needed there.
 
 5. Restart the harness. The sidebar now shows a single 用量 action backed by
    the durable ledger, for every session, with no approval prompts.
@@ -95,52 +117,89 @@ plugin reads only public services — it changes no harness code.
 - **Stat cards** — total / input / output tokens, cache-hit share, cache
   read/write, session count, turns, steps, LLM and tool wall time, decode
   throughput.
-- **Usage trend (per day)** — stacked input/output bars with a cumulative
-  line, legend, dashed gridlines, sparse date ticks, and window selection.
+- **Usage trend (per day)** — stacked input/output bars against the daily
+  axis, plus a cumulative line against its own right-hand axis: the running
+  total grows monotonically, so one shared scale would pin it to the top after
+  the first day and it would say nothing. Legend, dashed gridlines, sparse date
+  ticks, and a 7-day / 30-day / all window selector.
 - **Model usage** — per-model totals including the models subagents billed,
   with distinct-session counts.
 - **Session table** — per-session tokens, newest billed model, turns/steps,
   with a 子代理 badge for subagent sessions.
 - **Backup & migration** — export (copy the JSON document to a file) and
   import (paste a backup and merge it).
+- **Localized copy** — every string comes from the `usage-dashboard` locale
+  namespace (zh + en). Nothing is hardcoded in the components.
 
 ## Data semantics
 
 - Each ledger record is keyed by `sessionId@createdAt` and carries the folded
   state (per-day and per-model token buckets, turns/steps/timings, newest
-  billed model) plus a seq watermark. Records only ever advance: writes are
-  serialized per key and a lower-watermark snapshot can never regress a stored
-  record.
-- A session's own suffix starts at its header's `seedLength`: fork and
-  subagent children count exactly what they themselves billed, and the
-  inherited prefix stays attributed to the ancestor — the totals are the true
-  billed usage with no double counting anywhere in a fork tree.
+  billed model) plus a seq watermark and the fold version `v`. Records only
+  ever advance **within one fold version**: a same-or-newer watermark from the
+  current version wins, while a record from an older fold is replaced even at
+  an equal seq, because its numbers came from different semantics.
+- A session's own suffix starts at `inheritedEventCount`: fork and subagent
+  children count exactly what they themselves billed, and the inherited prefix
+  stays attributed to the ancestor — the totals are the true billed usage with
+  no double counting anywhere in a fork tree. (The harness's own `tokenUsage`
+  projection folds the whole log, prefix included, so a child's projection is
+  *not* the right comparison for this ledger.)
 - Live sessions fold through `session/event` listeners registered with
   `{ global: true }` (at the host root this is the default view anyway; the
   flag keeps the code scope-independent). Activation heals every stored tail,
   materializes live cells, and the report additionally backfills any session
   the ledger has never seen, so the report is complete even for sessions
   created while the plugin was stopped.
+- Stored logs are read through a read handle opened per session and always
+  closed; a log this build cannot faithfully interpret (`formatStatus ===
+  'migration-required'`) is skipped rather than guessed at.
 - The backup document is `{ format: 'dsh-usage-dashboard-backup', version: 1,
-  exportedAt, records }`. Import validates every record and merges by key: a
-  record is adopted only when its seq is higher than the stored one, so
-  repeated imports are idempotent.
+  exportedAt, records }`. Import validates every record, skips records written
+  by a different fold version, and merges by key: a record is adopted only when
+  its seq is higher than the stored one, so repeated imports are idempotent.
 - The browser half fetches `/usage-dashboard/report`, `/usage-dashboard/export`,
   and `/usage-dashboard/import` (same-origin webServer routes registered by the
   host half) — the dynamic runner's `harness.handle`/`host.call` channel does
-  not exist for composition rows.
+  not exist for composition rows. Those routes expose every session's cwd and
+  token totals and can rewrite the ledger, so they answer only a loopback
+  `Host`, and only a matching `Origin` when the request carries one.
 
 ## Known limitations
 
 - **Backup travels as text.** Export renders the JSON document in a textarea
   (copy it to a file); import accepts the same JSON pasted back.
+- **Backups are fold-version bound.** A record produced by another fold
+  version is skipped on import rather than merged, so importing an export from
+  this release into a future fold does not poison the report.
 - **Day buckets use the host's local calendar.** Totals never depend on the
   bucket; only the trend chart's grouping does.
 - **Sessions whose logs were deleted before the plugin ever ran** cannot be
-  reconstructed — there is nothing left to fold. Everything present in the
-  store is counted.
+  reconstructed — there is nothing left to fold. A record already in the
+  ledger stays authoritative when its log disappears, which is why a deleted
+  conversation keeps its (possibly older-version) numbers.
 - Per-session titles are joined from the live session list when available;
   sessions no longer in the list (e.g. deleted) show a short id.
+
+## Changelog
+
+### 2.1.0 — repair against harness 0.2.x
+
+- Fold inputs moved to `snapshotEvents()` + `inheritedEventCount`; the removed
+  `session.events` and `header.seedLength` reads had stopped every live fold
+  and turned fork handling back into double counting.
+- Heal/backfill moved to the handle-based persistence seam
+  (`open`/`read`/`close`) and the `{ header, … }` list shape; `readFrom` is
+  gone, so stored history was never re-read.
+- Fold version 3: older-version records are replaced even at an equal seq, and
+  imports from another fold version are refused.
+- TTFT and decode throughput read the attempt's compacted stream, because the
+  live `assistant/chunk` usage event no longer exists.
+- The trend chart's cumulative line uses its own right-hand axis instead of
+  being clamped to the busiest single day.
+- All dialog copy moved into the `usage-dashboard` locale namespace (zh + en).
+- The report/export/import routes check `Host`/`Origin` and reject non-`POST`
+  imports.
 
 ## Repository layout
 

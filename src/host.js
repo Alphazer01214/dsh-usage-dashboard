@@ -13,12 +13,28 @@
 // code scope-independent (it was load-bearing when this half ran inside an
 // agent scope as a dynamic package).
 
-// FOLD_VERSION 2: the fold math is unchanged; the bump is a REPAIR marker.
-// v1 could double-count a fork child by folding its inherited seed prefix
-// (a live child's first own event dropped the strict seq check, then the
-// catch-up refolded from seq 0). v2 makes every activation heal refold all
-// records from each session's seed boundary and clears the poisoned ones.
-const FOLD_VERSION = 2
+// ---- API surface this half is written against (harness 0.2.x) ----
+// Session reads:  session.snapshotEvents(from, toExclusive), session.seq,
+//                 session.inheritedEventCount. The old `session.events`
+//                 array and `session.header.seedLength` are GONE; reading
+//                 either one throws inside the event listener, and the
+//                 harness contains listener failures (log + continue), so
+//                 the ledger would silently stop advancing.
+// Stored logs:    await ctx.sessionPersistence.open(id, 'read') -> handle,
+//                 handle.inheritedEventCount, await handle.read(offset),
+//                 await handle.close(). `readFrom` is GONE, and `list()`
+//                 returns { header, formatStatus, revision, sizeBytes,
+//                 location } rather than a flat header.
+// Token usage:    assistant/message carries `usage`; the `assistant/chunk`
+//                 usage chunk is no longer emitted, and the timed model
+//                 stream lives on assistant/message.stream.
+
+// FOLD_VERSION 3: a REPAIR marker, like the v2 bump before it.
+// v3 changes where the fold reads its inputs (snapshotEvents +
+// inheritedEventCount instead of the removed `events`/`seedLength` fields),
+// so every activation heal refolds from each session's inherited boundary and
+// replaces older-version records even at an equal seq.
+const FOLD_VERSION = 3
 const WRITE_EVERY_EVENTS = 200
 const WRITE_INTERVAL_MS = 5000
 const BACKUP_FORMAT = 'dsh-usage-dashboard-backup'
@@ -97,6 +113,22 @@ function outputTokensOf(usage) {
   const value = usage.outputTokens
   return isNonNegNum(value) ? value : null
 }
+// First-token time of one assistant/message attempt, read from its compacted
+// model stream. Records are `{ type: 'text-chunks' | 'reasoning-chunks' |
+// 'tool-call-chunks' | 'chunk', time0 | time, dt: gap[], ... }`; a stream can
+// open on a non-text record, so every timestamped record is considered rather
+// than only the first one.
+function firstTokenTimeOf(stream) {
+  if (!Array.isArray(stream)) return null
+  let first = null
+  for (const record of stream) {
+    if (!isPlainObject(record)) continue
+    const time = typeof record.time0 === 'number' ? record.time0 : record.time
+    if (typeof time !== 'number' || !Number.isFinite(time)) continue
+    if (first === null || time < first) first = time
+  }
+  return first
+}
 function initState() {
   return {
     model: undefined,
@@ -133,6 +165,7 @@ function applyEvent(state, event) {
     let turn = 0
     let step = 0
     if (type === 'assistant/chunk' && event.data.chunk.type === 'usage') {
+      // Legacy logs only: current builds record usage on assistant/message.
       usage = event.data.chunk.usage
       turn = event.data.turn
       step = event.data.step
@@ -171,6 +204,7 @@ function applyEvent(state, event) {
       next = { ...next, openStep: { turn: event.data.turn, step: event.data.step, startTime: event.time, firstTokenTime: null } }
       break
     case 'assistant/chunk': {
+      // Legacy logs only: the live chunk stream no longer reaches the log.
       const open = next.openStep
       if (open === null || open.turn !== event.data.turn || open.step !== event.data.step) break
       if (open.firstTokenTime !== null || !isTokenDelta(event.data.chunk)) break
@@ -181,11 +215,17 @@ function applyEvent(state, event) {
       const open = next.openStep
       if (open === null || open.turn !== event.data.turn || open.step !== event.data.step) break
       next = { ...next, llmMs: next.llmMs + Math.max(0, event.time - open.startTime), openStep: null }
-      if (open.firstTokenTime !== null) {
-        next = { ...next, ttftMs: next.ttftMs + Math.max(0, open.firstTokenTime - open.startTime), ttftSteps: next.ttftSteps + 1 }
+      // The live chunk stream is gone, so TTFT and decode time come from the
+      // attempt's own compacted stream: its first timed record is the first
+      // token, and the message's own timestamp ends the decode window.
+      const firstTokenTime = open.firstTokenTime !== null
+        ? open.firstTokenTime
+        : firstTokenTimeOf(event.data.stream)
+      if (firstTokenTime !== null && firstTokenTime >= open.startTime) {
+        next = { ...next, ttftMs: next.ttftMs + (firstTokenTime - open.startTime), ttftSteps: next.ttftSteps + 1 }
         const outputTokens = outputTokensOf(event.data.usage)
         if (outputTokens !== null) {
-          next = { ...next, decodeMs: next.decodeMs + Math.max(0, event.time - open.firstTokenTime), decodeTokens: next.decodeTokens + outputTokens }
+          next = { ...next, decodeMs: next.decodeMs + Math.max(0, event.time - firstTokenTime), decodeTokens: next.decodeTokens + outputTokens }
         }
       }
       break
@@ -296,6 +336,53 @@ function validateRecord(value) {
   return value
 }
 
+// A stored-session observation from `sessionPersistence.list()`:
+// `{ header, formatStatus, revision, sizeBytes, location }`. Older builds
+// returned the header itself, so both shapes are normalized here.
+function storedHeader(meta) {
+  if (!isPlainObject(meta)) return {}
+  if (isPlainObject(meta.header)) {
+    return {
+      id: meta.header.id,
+      createdAt: meta.header.createdAt,
+      cwd: meta.header.cwd,
+      parentSession: meta.header.parentSession,
+      origin: meta.header.origin,
+      formatStatus: meta.formatStatus,
+    }
+  }
+  return {
+    id: meta.id,
+    createdAt: meta.createdAt,
+    cwd: meta.cwd,
+    parentSession: meta.parentSession,
+    origin: meta.origin,
+  }
+}
+function usableStoredHeader(header) {
+  return typeof header.id === 'string' && header.id !== '' && isNonNegInt(header.createdAt)
+}
+
+// Read one stored log from `from` to the end. The service has no `readFrom`:
+// open a read handle, take its slice, and always close the handle.
+async function readStoredLog(persistence, id, from) {
+  const handle = await persistence.open(id, 'read')
+  try {
+    const inherited = isNonNegInt(handle.inheritedEventCount) ? handle.inheritedEventCount : 0
+    const read = await handle.read(Math.max(isNonNegInt(from) ? from : 0, inherited))
+    return {
+      inheritedEventCount: inherited,
+      events: Array.isArray(read && read.events) ? read.events : [],
+    }
+  } finally {
+    try {
+      await handle.close()
+    } catch (error) {
+      // A read handle's close carries no ledger state worth failing the heal.
+    }
+  }
+}
+
 export const name = 'usage-dashboard'
 export const inject = ['timer', 'webServer']
 
@@ -359,14 +446,38 @@ export async function apply(ctx) {
       foldOne(cell, event)
     }
   }
+  // Fold a stored slice that starts at an arbitrary offset. `floor` is the
+  // session's inherited (fork) prefix length: those events were already
+  // counted by the ancestor's record and must never be folded twice.
+  function foldStored(cell, events, floor) {
+    const start = Math.max(isNonNegInt(floor) ? floor : 0, cell.seq + 1)
+    for (const event of events) {
+      if (!event || !isNonNegInt(event.seq)) continue
+      if (event.seq < start) continue
+      foldOne(cell, event)
+    }
+  }
+  // The fork boundary of a live session: how many leading events it inherited
+  // from its source. `header.seedLength` is gone; the header validator rejects
+  // that field outright.
+  function inheritedFloor(session) {
+    const value = session.inheritedEventCount
+    return isNonNegInt(value) ? value : 0
+  }
+  // The session's committed log. `session.events` was removed;
+  // snapshotEvents() returns the same frozen array for a full read.
+  function sessionEvents(session) {
+    if (typeof session.snapshotEvents === 'function') return session.snapshotEvents()
+    return Array.isArray(session.events) ? session.events : []
+  }
   function foldUpTo(cell, session, uptoSeq) {
     // The seed floor is load-bearing: a fork child's log starts with its
     // inherited ancestor prefix, which the ancestor's own record already
     // counts. Folding from cell.seq+1 alone could refold the seed when the
     // cell was created mid-suffix (first own event), double-counting it.
-    const from = Math.max(cell.seq + 1, session.header.seedLength || 0)
+    const from = Math.max(cell.seq + 1, inheritedFloor(session))
     if (uptoSeq < from) return
-    const events = session.events
+    const events = sessionEvents(session)
     for (let index = from; index < events.length; index += 1) {
       const event = events[index]
       if (!event || event.seq > uptoSeq) break
@@ -388,10 +499,12 @@ export async function apply(ctx) {
     const cell = makeCell(session.id, session.header.createdAt, session.header.cwd, session.header.parentSession, session.header.origin)
     if (usable) {
       adoptRecord(cell, record)
-      foldEvents(cell, session.events.slice(cell.seq + 1), uptoSeq)
+      foldEvents(cell, sessionEvents(session).slice(cell.seq + 1), uptoSeq)
     } else {
-      if (record !== undefined) console.error('[usage-dashboard] session ' + session.id + ' has a mismatched stored record; folding fresh')
-      foldEvents(cell, session.events.slice(session.header.seedLength || 0), uptoSeq)
+      if (record !== undefined) {
+        console.error('[usage-dashboard] session ' + session.id + ' has a stored record the current fold cannot reuse; folding fresh')
+      }
+      foldEvents(cell, sessionEvents(session).slice(inheritedFloor(session)), uptoSeq)
       cell.dirty = cell.seq >= 0
     }
     liveCells.set(key, cell)
@@ -435,7 +548,13 @@ export async function apply(ctx) {
     const job = async () => {
       const current = table.get(key)
       const record = recordOf(cell)
-      if (current !== undefined && current.seq >= record.seq && current.createdAt === record.createdAt) return false
+      // Records only advance within one fold version. A record from an older
+      // version was produced by different semantics, so it must be replaced
+      // even at an equal watermark instead of pinning the key.
+      if (current !== undefined
+        && current.createdAt === record.createdAt
+        && current.v === record.v
+        && current.seq >= record.seq) return false
       await table.put(key, record)
       return true
     }
@@ -461,9 +580,9 @@ export async function apply(ctx) {
   // other conversation's usage.
   ctx.on('session/event', (session, event) => {
     const cell = cellForLive(session, event.seq - 1)
-    // Tolerant advance check: for a fork child the first own event has seq
-    // = seedLength (>= 1), so the strict === cell.seq + 1 check (cell.seq is
-    // still -1) must not drop it.
+    // Tolerant advance check: a fork child's first own event has seq =
+    // inheritedEventCount (>= 1), so a strict === cell.seq + 1 check (cell.seq
+    // is still -1) would drop it.
     if (event.seq <= cell.seq) return
     foldOne(cell, event)
     cell.pending += 1
@@ -483,7 +602,7 @@ export async function apply(ctx) {
     const key = recordKey(session.id, session.header.createdAt)
     const cell = liveCells.get(key)
     if (cell === undefined) return
-    foldUpTo(cell, session, session.events.length - 1)
+    foldUpTo(cell, session, sessionEvents(session).length - 1)
     void flushSoft(cell, session, 'dispose')
     if (cell.timer !== null) { cell.timer(); cell.timer = null }
     cell.pending = 0
@@ -507,7 +626,7 @@ export async function apply(ctx) {
       try {
         for (const session of sessionsService.list()) {
           liveIds.add(session.id)
-          const cell = cellForLive(session, session.events.length - 1)
+          const cell = cellForLive(session, sessionEvents(session).length - 1)
           try {
             await writeCell(recordKey(cell.id, cell.createdAt), cell)
           } catch (error) {
@@ -527,31 +646,33 @@ export async function apply(ctx) {
       return
     }
     for (const meta of metas) {
-      if (liveIds.has(meta.id)) continue
-      const key = recordKey(meta.id, meta.createdAt)
+      const header = storedHeader(meta)
+      if (!usableStoredHeader(header)) continue
+      if (liveIds.has(header.id)) continue
+      // A log this build cannot faithfully read is skipped, never guessed at.
+      if (header.formatStatus === 'migration-required') continue
+      const key = recordKey(header.id, header.createdAt)
       const record = table.get(key)
       const usable = record !== undefined
         && record.v === FOLD_VERSION
-        && record.createdAt === meta.createdAt
-        && record.cwd === meta.cwd
-      const from = usable ? record.seq + 1 : (meta.seedLength || 0)
-      let events
+        && record.createdAt === header.createdAt
+        && record.cwd === header.cwd
+      let stored
       try {
-        const read = await persistence.readFrom(meta.id, from)
-        events = read.events
+        stored = await readStoredLog(persistence, header.id, usable ? record.seq + 1 : 0)
       } catch (error) {
         // deleted or unreadable log: the stored record stays authoritative
         continue
       }
-      if (!Array.isArray(events) || events.length === 0) continue
-      const cell = makeCell(meta.id, meta.createdAt, meta.cwd, meta.parentSession, meta.origin)
+      if (stored.events.length === 0) continue
+      const cell = makeCell(header.id, header.createdAt, header.cwd, header.parentSession, header.origin)
       if (usable) adoptRecord(cell, record)
-      foldEvents(cell, events, Number.MAX_SAFE_INTEGER)
+      foldStored(cell, stored.events, stored.inheritedEventCount)
       if (cell.seq < 0) continue
       try {
         await writeCell(key, cell)
       } catch (error) {
-        console.error('[usage-dashboard] heal write for "' + meta.id + '" failed: ' + String(error))
+        console.error('[usage-dashboard] heal write for "' + header.id + '" failed: ' + String(error))
       }
     }
   }
@@ -662,23 +783,25 @@ export async function apply(ctx) {
       return
     }
     for (const meta of metas) {
-      const key = recordKey(meta.id, meta.createdAt)
+      const header = storedHeader(meta)
+      if (!usableStoredHeader(header)) continue
+      if (header.formatStatus === 'migration-required') continue
+      const key = recordKey(header.id, header.createdAt)
       if (table.get(key) !== undefined || liveCells.has(key)) continue
-      let events
+      let stored
       try {
-        const read = await persistence.readFrom(meta.id, meta.seedLength || 0)
-        events = read.events
+        stored = await readStoredLog(persistence, header.id, 0)
       } catch (error) {
         continue
       }
-      if (!Array.isArray(events) || events.length === 0) continue
-      const cell = makeCell(meta.id, meta.createdAt, meta.cwd, meta.parentSession, meta.origin)
-      foldEvents(cell, events, Number.MAX_SAFE_INTEGER)
+      if (stored.events.length === 0) continue
+      const cell = makeCell(header.id, header.createdAt, header.cwd, header.parentSession, header.origin)
+      foldStored(cell, stored.events, stored.inheritedEventCount)
       if (cell.seq < 0) continue
       try {
         await writeCell(key, cell)
       } catch (error) {
-        console.error('[usage-dashboard] backfill write for "' + meta.id + '" failed: ' + String(error))
+        console.error('[usage-dashboard] backfill write for "' + header.id + '" failed: ' + String(error))
       }
     }
   }
@@ -695,7 +818,9 @@ export async function apply(ctx) {
       } catch (error) {
         valid = false
       }
-      if (!valid) {
+      // A record folded by another fold version carries numbers this build
+      // would not have produced; merging it would make the report lie.
+      if (!valid || record.v !== FOLD_VERSION) {
         skipped += 1
         continue
       }
@@ -722,10 +847,33 @@ export async function apply(ctx) {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(JSON.stringify(value))
   }
-  function jsonError(res, error) {
+  function jsonError(res, error, status = 400) {
     const message = error instanceof Error ? error.message : String(error)
-    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(JSON.stringify({ error: message }))
+  }
+  // These routes expose every session's cwd and token totals, and import can
+  // rewrite the ledger, so they answer only a loopback Host whose Origin (when
+  // present) matches it. That keeps a DNS-rebound page or another local
+  // origin from reading the ledger through the browser.
+  function isOwnOrigin(req) {
+    const headers = req && req.headers ? req.headers : {}
+    const host = headers.host
+    if (typeof host !== 'string' || host === '') return false
+    const hostname = host.replace(/:\d+$/, '').toLowerCase()
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1' && hostname !== '[::1]') return false
+    const origin = headers.origin
+    if (origin === undefined || origin === '') return true
+    try {
+      return new URL(origin).host === host
+    } catch (error) {
+      return false
+    }
+  }
+  function guard(req, res) {
+    if (isOwnOrigin(req)) return true
+    jsonError(res, new Error('forbidden origin'), 403)
+    return false
   }
   async function readBody(req) {
     let size = 0
@@ -740,23 +888,25 @@ export async function apply(ctx) {
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/usage-dashboard/report',
-    handler: async (_req, res) => {
+    handler: async (req, res) => {
+      if (!guard(req, res)) return
       try {
         await backfillUnknown()
         jsonResponse(res, buildReport())
       } catch (error) {
-        jsonError(res, error)
+        jsonError(res, error, 500)
       }
     },
   }), 'usage-dashboard: report route')
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/usage-dashboard/export',
-    handler: (_req, res) => {
+    handler: (req, res) => {
+      if (!guard(req, res)) return
       try {
         jsonResponse(res, { document: exportDocument() })
       } catch (error) {
-        jsonError(res, error)
+        jsonError(res, error, 500)
       }
     },
   }), 'usage-dashboard: export route')
@@ -764,13 +914,18 @@ export async function apply(ctx) {
     kind: 'exact',
     path: '/usage-dashboard/import',
     handler: async (req, res) => {
+      if (!guard(req, res)) return
+      if (req.method !== 'POST') {
+        jsonError(res, new Error('method not allowed'), 405)
+        return
+      }
       try {
         const raw = await readBody(req)
         const parsed = JSON.parse(raw)
         const document = parsed && typeof parsed === 'object' ? parsed.document : undefined
         jsonResponse(res, await importDocument(document))
       } catch (error) {
-        jsonError(res, error)
+        jsonError(res, error, 400)
       }
     },
   }), 'usage-dashboard: import route')

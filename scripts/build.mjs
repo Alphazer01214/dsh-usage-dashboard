@@ -16,8 +16,12 @@ const host = readFileSync(join(root, 'src', 'host.js'), 'utf8')
 writeFileSync(join(libDir, 'index.js'), host)
 
 const client = readFileSync(join(root, 'src', 'client.js'), 'utf8')
-if (client.match(/^export /m) === null) {
-  throw new Error('src/client.js carries no `export ` declarations — the bundle wrapper cannot assemble exports')
+// src/client.js declares `export const name/inject` and `export function
+// apply`; the bundle wrapper needs them as plain top-level declarations so
+// its factory can return { name, inject, apply }.
+const exported = client.match(/^export (?:const|function|async function) [A-Za-z_$][\w$]*/gm) ?? []
+if (exported.length === 0) {
+  throw new Error('src/client.js carries no `export const|function` declarations — the bundle wrapper cannot assemble exports')
 }
 const body = client.replace(/^export /gm, '')
 const bundle = [
